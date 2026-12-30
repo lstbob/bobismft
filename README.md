@@ -210,11 +210,7 @@ The app creates missing directories with mode 0700. The app refuses a data direc
 
 ### Migration from version 0.1.0
 
-Version 0.1.0 kept the files in `data/` below the current working directory. Run this command in the directory that contains `data`:
-
-```sh
-mkdir -p ~/.local/share/bobismft && mv data/*.ohb ~/.local/share/bobismft/
-```
+Version 0.1.0 had a bug: it saved every meal plan to one file, `data/0000-00-00.ohb`. The date of that file is not valid, so version 0.2.0 cannot load it. You cannot move these plans. Enter them again with `ohbobismft nmp`.
 
 ## Security
 
