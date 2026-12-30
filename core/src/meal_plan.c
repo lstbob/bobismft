@@ -135,7 +135,9 @@ static char *ltrim(char *s) {
 bool day_plan_parse(const char *text, DayPlan *out) {
     if (!text || !out) return false;
 
+    Date date = out->date;
     day_plan_clear(out);
+    out->date = date;
 
     char *buf = strdup(text);
     if (!buf) return false;

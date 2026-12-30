@@ -7,6 +7,9 @@
 
 #define MAX_DATE_STR_LEN 64
 
+bool is_leap_year(int year);
+int days_in_month(int year, int month);
+int month_name_cap(int month, char *out, size_t out_len);
 bool parse_date(const char *input, Date *out);
 bool parse_english_date(const char *input, Date *out);
 int format_date(const char *input, Date d, char *out, size_t out_len);

@@ -51,6 +51,39 @@ static void test_sanitize_all_invalid(void) {
     PASS();
 }
 
+static void test_del_dropped(void) {
+    TEST("DEL removed");
+    char buf[] = "a\x7f" "b";
+    sanitize_string(buf, sizeof(buf));
+    ASSERT(strcmp(buf, "ab") == 0, "");
+    PASS();
+}
+
+static void test_c1_dropped(void) {
+    TEST("C1 control removed");
+    char buf[] = "a\xC2\x9B" "b";
+    sanitize_string(buf, sizeof(buf));
+    ASSERT(strcmp(buf, "ab") == 0, "");
+    PASS();
+}
+
+static void test_utf8_kept(void) {
+    TEST("UTF-8 letter kept");
+    char buf[] = "\xC3\xA9";
+    sanitize_string(buf, sizeof(buf));
+    ASSERT(strcmp(buf, "\xC3\xA9") == 0, "");
+    PASS();
+}
+
+static void test_text_keeps_newline_tab(void) {
+    TEST("sanitize_text keeps newline and tab");
+    char buf[] = "a\n\tb\033[2J\r\x7f" "c\xC2\x85" "d";
+    size_t n = sanitize_text(buf, sizeof(buf) - 1);
+    ASSERT(strcmp(buf, "a\n\tb[2Jcd") == 0, "content");
+    ASSERT_EQ(n, strlen("a\n\tb[2Jcd"), "length");
+    PASS();
+}
+
 static void test_parse_positive_int_valid(void) {
     TEST("parse valid int");
     ASSERT_EQ(parse_positive_int("42"), 42, "42");
@@ -86,6 +119,10 @@ int main(void) {
     test_sanitize_carriage_return();
     test_sanitize_tab_kept();
     test_sanitize_all_invalid();
+    test_del_dropped();
+    test_c1_dropped();
+    test_utf8_kept();
+    test_text_keeps_newline_tab();
     test_parse_positive_int_valid();
     test_parse_positive_int_negative();
     test_parse_positive_int_garbage();

@@ -9,7 +9,7 @@ typedef struct {
 } TermSize;
 
 TermSize get_term_size(void);
-void raw_mode_enable(void);
+bool raw_mode_enable(void);
 void raw_mode_disable(void);
 int read_key(void);
 

@@ -23,6 +23,26 @@ static const char *DOW_ABBR[] = {
     "sun", "mon", "tue", "wed", "thu", "fri", "sat"
 };
 
+bool is_leap_year(int year) {
+    return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+}
+
+int days_in_month(int year, int month) {
+    static const int dim[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month < 1 || month > 12) return 0;
+    if (month == 2 && is_leap_year(year)) return 29;
+    return dim[month - 1];
+}
+
+int month_name_cap(int month, char *out, size_t out_len) {
+    const char *mn = month_name(month);
+    if (!mn) {
+        if (out_len > 0) out[0] = '\0';
+        return 0;
+    }
+    return snprintf(out, out_len, "%c%s", toupper((unsigned char)mn[0]), mn + 1);
+}
+
 static int month_from_name(const char *s) {
     for (int i = 0; i < 12; i++) {
         if (strcmp(s, MONTH_NAMES[i]) == 0 || strcmp(s, MONTH_ABBR[i]) == 0) {
@@ -51,8 +71,8 @@ static void str_lower(char *dst, const char *src, size_t max_len) {
 }
 
 static int parse_iso_date(const char *s, Date *out) {
-    int y, m, d;
-    if (sscanf(s, "%d-%d-%d", &y, &m, &d) == 3) {
+    int y, m, d, n = 0;
+    if (sscanf(s, "%d-%d-%d%n", &y, &m, &d, &n) == 3 && s[n] == '\0') {
         out->year = y;
         out->month = m;
         out->day = d;
@@ -63,8 +83,8 @@ static int parse_iso_date(const char *s, Date *out) {
 
 static int parse_us_date(const char *s, Date *out) {
     char month_str[32];
-    int d, y;
-    if (sscanf(s, "%31s %d, %d", month_str, &d, &y) == 3) {
+    int d, y, n = 0;
+    if (sscanf(s, "%31s %d, %d%n", month_str, &d, &y, &n) == 3 && s[n] == '\0') {
         char lower[32];
         str_lower(lower, month_str, sizeof(lower));
         int m = month_from_name(lower);
@@ -80,8 +100,8 @@ static int parse_us_date(const char *s, Date *out) {
 
 static int parse_eu_date(const char *s, Date *out) {
     char month_str[32];
-    int d, y;
-    if (sscanf(s, "%d %31s %d", &d, month_str, &y) == 3) {
+    int d, y, n = 0;
+    if (sscanf(s, "%d %31s %d%n", &d, month_str, &y, &n) == 3 && s[n] == '\0') {
         char lower[32];
         str_lower(lower, month_str, sizeof(lower));
         int m = month_from_name(lower);
@@ -109,7 +129,8 @@ static int parse_relative_day(const char *s, Date *out) {
 
 static int parse_next_dow(const char *s, Date *out) {
     char dow_str[32];
-    if (sscanf(s, "next %31s", dow_str) == 1) {
+    int n = 0;
+    if (sscanf(s, "next %31s%n", dow_str, &n) == 1 && s[n] == '\0') {
         char lower[32];
         str_lower(lower, dow_str, sizeof(lower));
         int target_dow = dow_from_name(lower);
@@ -144,27 +165,13 @@ bool parse_date(const char *input, Date *out) {
     return parse_english_date(input, out);
 }
 
-static void cap_first(char *dst, const char *src, size_t max_len) {
-    if (src[0]) {
-        dst[0] = (char)toupper((unsigned char)src[0]);
-        size_t i = 1;
-        while (src[i] && i < max_len - 1) {
-            dst[i] = src[i];
-            i++;
-        }
-        dst[i] = '\0';
-    } else {
-        dst[0] = '\0';
-    }
-}
-
 int format_date(const char *fmt, Date d, char *out, size_t out_len) {
     if (!fmt || strcmp(fmt, "iso") == 0) {
         return snprintf(out, out_len, "%04d-%02d-%02d", d.year, d.month, d.day);
     }
     if (strcmp(fmt, "long") == 0) {
         char month_cap[32];
-        cap_first(month_cap, MONTH_NAMES[d.month - 1], sizeof(month_cap));
+        month_name_cap(d.month, month_cap, sizeof(month_cap));
         return snprintf(out, out_len, "%s %d, %d",
                         month_cap, d.day, d.year);
     }
@@ -173,11 +180,12 @@ int format_date(const char *fmt, Date d, char *out, size_t out_len) {
 
 Date date_today(void) {
     time_t now = time(NULL);
-    struct tm *local = localtime(&now);
+    struct tm local;
+    if (!localtime_r(&now, &local)) return (Date){0, 0, 0};
     Date d = {
-        .year = local->tm_year + 1900,
-        .month = local->tm_mon + 1,
-        .day = local->tm_mday
+        .year = local.tm_year + 1900,
+        .month = local.tm_mon + 1,
+        .day = local.tm_mday
     };
     return d;
 }
@@ -192,6 +200,7 @@ Date add_days(Date d, int days) {
     tm.tm_mon = d.month - 1;
     tm.tm_mday = d.day;
     tm.tm_hour = 12;
+    tm.tm_isdst = -1;
 
     mktime(&tm);
     tm.tm_mday += days;
@@ -211,6 +220,7 @@ int day_of_week(Date d) {
     tm.tm_mon = d.month - 1;
     tm.tm_mday = d.day;
     tm.tm_hour = 12;
+    tm.tm_isdst = -1;
 
     mktime(&tm);
     return tm.tm_wday;

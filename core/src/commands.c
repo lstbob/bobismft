@@ -28,7 +28,13 @@ static void print_day_plan(const DayPlan *plan, const char *label) {
     }
 }
 
-static bool plan_day_via_editor(Date date, bool *skipped) {
+typedef enum {
+    PLAN_SAVED,
+    PLAN_SKIPPED,
+    PLAN_FAILED
+} PlanOutcome;
+
+static PlanOutcome plan_day_via_editor(Date date) {
     char date_str[MAX_DATE_STR_LEN];
     format_date("long", date, date_str, sizeof(date_str));
     printf("\n--- Meal plan for %s ---\n", date_str);
@@ -36,17 +42,18 @@ static bool plan_day_via_editor(Date date, bool *skipped) {
     char initial[2048];
     size_t initial_len = 0;
 
+    DayPlan existing;
+    day_plan_clear(&existing);
     if (plan_exists(date)) {
-        DayPlan existing;
-        load_day_plan(date, &existing);
-        print_day_plan(&existing, "Existing plan");
-        initial_len = day_plan_serialize(&existing, initial, sizeof(initial));
-    } else {
-        DayPlan empty;
-        day_plan_clear(&empty);
-        empty.date = date;
-        initial_len = day_plan_serialize(&empty, initial, sizeof(initial));
+        if (load_day_plan(date, &existing)) {
+            print_day_plan(&existing, "Existing plan");
+        } else {
+            printf("warning: the saved meal plan for %s is damaged and cannot be shown\n", date_str);
+            day_plan_clear(&existing);
+        }
     }
+    existing.date = date;
+    initial_len = day_plan_serialize(&existing, initial, sizeof(initial));
 
     printf("Opening editor...\n");
     char *edited = NULL;
@@ -54,8 +61,7 @@ static bool plan_day_via_editor(Date date, bool *skipped) {
     if (!open_editor(initial_len > 0 ? initial : NULL, initial_len,
                      &edited, &edited_len)) {
         fprintf(stderr, "error: editor failed\n");
-        if (skipped) *skipped = true;
-        return false;
+        return PLAN_FAILED;
     }
 
     DayPlan plan;
@@ -64,8 +70,7 @@ static bool plan_day_via_editor(Date date, bool *skipped) {
     if (!day_plan_parse(edited, &plan)) {
         fprintf(stderr, "error: could not parse plan\n");
         free(edited);
-        if (skipped) *skipped = true;
-        return false;
+        return PLAN_FAILED;
     }
     free(edited);
 
@@ -76,19 +81,16 @@ static bool plan_day_via_editor(Date date, bool *skipped) {
 
     if (!any_meal) {
         printf("No meals entered — nothing to save.\n");
-        if (skipped) *skipped = true;
-        return false;
+        return PLAN_SKIPPED;
     }
 
     if (!save_day_plan(&plan)) {
         fprintf(stderr, "error: could not save plan for %s\n", date_str);
-        if (skipped) *skipped = true;
-        return false;
+        return PLAN_FAILED;
     }
 
     printf("Saved plan for %s\n", date_str);
-    if (skipped) *skipped = false;
-    return true;
+    return PLAN_SAVED;
 }
 
 static Date prompt_date_default(Date def) {
@@ -113,8 +115,31 @@ static Date prompt_date(void) {
     return prompt_date_default(date_tomorrow());
 }
 
+static bool has_flag(int argc, char *argv[], int start, const char *flag) {
+    for (int i = start; i < argc; i++) {
+        if (strcmp(argv[i], flag) == 0) return true;
+    }
+    return false;
+}
+
+static int parse_date_flag(int argc, char *argv[], int start, Date *out) {
+    for (int i = start; i < argc; i++) {
+        if (strcmp(argv[i], "-d") != 0) continue;
+        if (i + 1 >= argc) {
+            fprintf(stderr, "error: -d needs a date\n");
+            return -1;
+        }
+        if (!parse_date(argv[i + 1], out)) {
+            fprintf(stderr, "error: could not parse date '%s'\n", argv[i + 1]);
+            return -1;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 int cmd_nmp(int argc, char *argv[]) {
-    bool weekly = (argc >= 3 && strcmp(argv[2], "-w") == 0);
+    bool weekly = has_flag(argc, argv, 2, "-w");
 
     if (weekly) {
         Date start = date_today();
@@ -123,58 +148,45 @@ int cmd_nmp(int argc, char *argv[]) {
 
         int planned = 0;
         int skipped = 0;
+        int failed = 0;
         for (int i = 0; i < 7; i++) {
             Date d = add_days(start, i);
-            bool was_skipped = false;
-            if (!plan_day_via_editor(d, &was_skipped)) {
-                if (was_skipped) skipped++;
-            } else {
-                planned++;
-            }
+            PlanOutcome outcome = plan_day_via_editor(d);
+            if (outcome == PLAN_SAVED) planned++;
+            else if (outcome == PLAN_SKIPPED) skipped++;
+            else failed++;
         }
         printf("\nWeekly plan complete: %d days planned, %d days kept existing.\n",
                planned, skipped);
-    } else {
-        Date target = prompt_date();
-        plan_day_via_editor(target, NULL);
+        return failed > 0 ? 1 : 0;
     }
 
-    return 0;
-}
+    Date specified;
+    int has_date = parse_date_flag(argc, argv, 2, &specified);
+    if (has_date < 0) return 1;
 
-static void load_day_plans_for_month(int year, int month, DayPlan *out, int *count) {
-    Date start = {year, month, 1};
-    int dim = 31;
-    if (month == 2) {
-        dim = ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0) ? 29 : 28;
-    } else if (month == 4 || month == 6 || month == 9 || month == 11) {
-        dim = 30;
-    }
-    Date end = {year, month, dim};
-
-    Date dates[31];
-    int found = list_plans_in_range(start, end, dates, 31);
-    *count = 0;
-    for (int i = 0; i < found && *count < 31; i++) {
-        if (load_day_plan(dates[i], &out[*count])) {
-            (*count)++;
-        }
-    }
+    Date target = has_date ? specified : prompt_date();
+    return plan_day_via_editor(target) == PLAN_FAILED ? 1 : 0;
 }
 
 int cmd_smp(int argc, char *argv[]) {
     Date cursor = date_today();
     ViewMode view = VIEW_DAILY;
 
-    if (argc >= 4 && strcmp(argv[2], "-d") == 0) {
-        Date d;
-        if (parse_date(argv[3], &d)) {
-            cursor = d;
-        }
-    }
+    Date specified;
+    int has_date = parse_date_flag(argc, argv, 2, &specified);
+    if (has_date < 0) return 1;
+    if (has_date) cursor = specified;
 
-    raw_mode_enable();
-    atexit(raw_mode_disable);
+    if (!raw_mode_enable()) {
+        fprintf(stderr, "error: the viewer needs an interactive terminal\n");
+        return 1;
+    }
+    static bool exit_hook_set = false;
+    if (!exit_hook_set) {
+        atexit(raw_mode_disable);
+        exit_hook_set = true;
+    }
 
     int running = 1;
     while (running) {
@@ -200,11 +212,10 @@ int cmd_smp(int argc, char *argv[]) {
                 int count = 0;
                 for (int i = 0; i < 7; i++) {
                     Date d = add_days(start, i);
-                    day_plan_clear(&days[i]);
-                    days[i].date = d;
                     if (load_day_plan(d, &days[i])) {
                         count++;
                     }
+                    days[i].date = d;
                 }
                 if (count == 0) {
                     printf("\n  " ANSI_BOLD ANSI_CYAN "Weekly View" ANSI_RESET "\n\n");
@@ -215,14 +226,12 @@ int cmd_smp(int argc, char *argv[]) {
                 break;
             }
             case VIEW_MONTHLY: {
-                DayPlan plans[31];
-                int count;
-                load_day_plans_for_month(cursor.year, cursor.month, plans, &count);
+                Date mstart = {cursor.year, cursor.month, 1};
+                Date mend = {cursor.year, cursor.month,
+                             days_in_month(cursor.year, cursor.month)};
                 Date plan_dates[31];
-                for (int i = 0; i < count; i++) {
-                    plan_dates[i] = plans[i].date;
-                }
-                grid_draw_month(cursor.year, cursor.month, plan_dates, count, term);
+                int found = list_plans_in_range(mstart, mend, plan_dates, 31);
+                grid_draw_month(cursor.year, cursor.month, plan_dates, found, term);
                 break;
             }
             default:
@@ -240,6 +249,9 @@ int cmd_smp(int argc, char *argv[]) {
 
         int key = read_key();
         switch (key) {
+            case KEY_NONE:
+                running = 0;
+                break;
             case 'q':
             case KEY_ESC:
                 running = 0;
@@ -281,8 +293,8 @@ int cmd_smp(int argc, char *argv[]) {
                 raw_mode_disable();
                 printf("\n");
                 Date d = prompt_date_default(cursor);
-                plan_day_via_editor(d, NULL);
-                raw_mode_enable();
+                (void)plan_day_via_editor(d);
+                (void)raw_mode_enable();
                 break;
             }
             case KEY_RIGHT:

@@ -63,6 +63,8 @@ core/tests/test_sanitize
 core/tests/test_storage
 core/tests/test_editor
 core/tests/test_meal_plan_serialize
+renderer/tests/test_grid
+renderer/tests/test_tui
 
 # Runtime data
 data/

@@ -13,6 +13,11 @@ void strip_newline(char *s) {
 
 bool read_line(char *buf, size_t size) {
     if (!fgets(buf, (int)size, stdin)) return false;
+    size_t n = strlen(buf);
+    if (n == size - 1 && buf[n - 1] != '\n') {
+        int ch;
+        while ((ch = getchar()) != '\n' && ch != EOF) {}
+    }
     strip_newline(buf);
     sanitize_string(buf, size);
     return true;

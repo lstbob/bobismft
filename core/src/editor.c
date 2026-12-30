@@ -1,13 +1,13 @@
 #include "editor.h"
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
-/* Search $PATH for an executable named `name`. Returns true if found and
- * executable. This avoids hardcoding /usr/bin/nvim, which could grab a stale
- * distro nvim (e.g. 0.10.4) instead of /usr/local/bin/nvim (0.12.2). */
 static bool find_in_path(const char *name) {
     const char *path = getenv("PATH");
     if (!path || !path[0]) return false;
@@ -31,75 +31,120 @@ static bool find_in_path(const char *name) {
 }
 
 static const char *find_editor(void) {
-    const char *env = getenv("EDITOR");
+    const char *env = getenv("VISUAL");
+    if (env && env[0]) return env;
+    env = getenv("EDITOR");
     if (env && env[0]) return env;
 
-    /* Bare names => execlp() resolves via PATH, preferring /usr/local/bin/nvim
-     * (or /opt/nvim) over a stale /usr/bin/nvim. */
     if (find_in_path("nvim")) return "nvim";
     if (find_in_path("vim"))  return "vim";
-    return "vi";  /* ships with every Linux distro */
+    return "vi";
+}
+
+static bool write_all(int fd, const char *data, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(fd, data, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        data += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+static bool read_all(int fd, char *buf, size_t len) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, buf + got, len - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    return got == len;
 }
 
 bool open_editor(const char *initial_content, size_t initial_len,
                  char **out_content, size_t *out_len) {
-    char template[] = "/tmp/bobismft_XXXXXX";
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || tmpdir[0] != '/') tmpdir = "/tmp";
+
+    char template[4096];
+    int tn = snprintf(template, sizeof(template), "%s/bobismft_XXXXXX", tmpdir);
+    if (tn < 0 || (size_t)tn >= sizeof(template)) return false;
+
     int fd = mkstemp(template);
     if (fd == -1) return false;
 
     if (initial_content && initial_len > 0) {
-        FILE *f = fdopen(fd, "w");
-        if (!f) { close(fd); unlink(template); return false; }
-        fwrite(initial_content, 1, initial_len, f);
-        fclose(f);
-    } else {
-        close(fd);
+        if (!write_all(fd, initial_content, initial_len)) {
+            close(fd);
+            unlink(template);
+            return false;
+        }
+    }
+    close(fd);
+
+    char cmd[4096];
+    int cn = snprintf(cmd, sizeof(cmd), "%s \"$1\"", find_editor());
+    if (cn < 0 || (size_t)cn >= sizeof(cmd)) {
+        unlink(template);
+        return false;
     }
 
-    const char *editor = find_editor();
     pid_t pid = fork();
-
     if (pid == -1) {
         unlink(template);
         return false;
     }
 
     if (pid == 0) {
-        execlp(editor, editor, template, (char *)NULL);
-        _exit(1);
+        execl("/bin/sh", "sh", "-c", cmd, "sh", template, (char *)NULL);
+        _exit(127);
     }
 
     int status;
-    waitpid(pid, &status, 0);
+    pid_t w;
+    do {
+        w = waitpid(pid, &status, 0);
+    } while (w == -1 && errno == EINTR);
 
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    if (w == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         unlink(template);
         return false;
     }
 
-    FILE *f = fopen(template, "rb");
-    if (!f) { unlink(template); return false; }
+    int rfd = open(template, O_RDONLY | O_CLOEXEC);
+    if (rfd == -1) { unlink(template); return false; }
 
-    fseek(f, 0, SEEK_END);
-    long fsize = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    if (fsize <= 0) {
-        fclose(f);
+    struct stat st;
+    if (fstat(rfd, &st) == -1 || !S_ISREG(st.st_mode) ||
+        st.st_size < 0 || (unsigned long long)st.st_size > EDITOR_MAX_BYTES) {
+        close(rfd);
         unlink(template);
-        *out_content = strdup("");
-        *out_len = 0;
-        return true;
+        return false;
     }
 
-    *out_content = (char *)malloc((size_t)fsize + 1);
-    if (!*out_content) { fclose(f); unlink(template); return false; }
+    size_t size = (size_t)st.st_size;
+    char *content = (char *)malloc(size + 1);
+    if (!content) { close(rfd); unlink(template); return false; }
 
-    size_t nread = fread(*out_content, 1, (size_t)fsize, f);
-    fclose(f);
+    if (size > 0 && !read_all(rfd, content, size)) {
+        free(content);
+        close(rfd);
+        unlink(template);
+        return false;
+    }
+    close(rfd);
     unlink(template);
 
-    (*out_content)[nread] = '\0';
-    *out_len = nread;
+    content[size] = '\0';
+    *out_content = content;
+    *out_len = size;
     return true;
 }
