@@ -4,7 +4,7 @@
 #include "storage.h"
 #include "commands.h"
 
-#define VERSION "0.1.0"
+#define VERSION "0.2.0"
 
 static void print_usage(void) {
     printf("ohbobismft -- diet planner v%s\n", VERSION);
@@ -12,10 +12,12 @@ static void print_usage(void) {
     printf("  ohbobismft              Show meal plan grid (default)\n");
     printf("  ohbobismft nmp          New meal plan (default: tomorrow)\n");
     printf("  ohbobismft nmp -w       New weekly meal plan\n");
+    printf("  ohbobismft nmp -d DATE  New meal plan for DATE\n");
     printf("  ohbobismft smp          Show meal plan grid\n");
     printf("  ohbobismft smp -d DATE  Show grid starting at DATE\n");
     printf("  ohbobismft -h, --help   Show this help\n");
     printf("  ohbobismft -v, --version Show version\n");
+    printf("\nData directory: %s\n", storage_dir());
 }
 
 int main(int argc, char *argv[]) {

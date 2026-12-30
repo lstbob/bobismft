@@ -28,14 +28,6 @@ static void print_trunc(const char *s, int max_width) {
     }
 }
 
-static int days_in_month(int year, int month) {
-    int dim[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) {
-        return 29;
-    }
-    return dim[month - 1];
-}
-
 static const char *DOW_SHORT[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 
 void grid_draw_day(const DayPlan *plan, TermSize term) {
@@ -136,17 +128,9 @@ void grid_draw_week(DayPlan days[7], int count, TermSize term) {
 
 void grid_draw_month(int year, int month, const Date *plans, int plan_count, TermSize term) {
     (void)term;
-    const char *mn = month_name(month);
+    char cap[32];
     char month_str[64];
-    if (mn && mn[0]) {
-        char cap[32];
-        cap[0] = (char)(mn[0] - 32);
-        size_t i = 1;
-        while (mn[i] && i < sizeof(cap) - 1) {
-            cap[i] = mn[i];
-            i++;
-        }
-        cap[i] = '\0';
+    if (month_name_cap(month, cap, sizeof(cap)) > 0) {
         snprintf(month_str, sizeof(month_str), "%s %d", cap, year);
     } else {
         snprintf(month_str, sizeof(month_str), "%d", year);
@@ -165,7 +149,6 @@ void grid_draw_month(int year, int month, const Date *plans, int plan_count, Ter
     int dim = days_in_month(year, month);
 
     for (int i = 0; i < start_dow; i++) {
-        if (i > 0) printf(" ");
         printf("    ");
     }
 

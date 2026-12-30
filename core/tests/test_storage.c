@@ -1,10 +1,14 @@
 #include "storage.h"
 #include "meal_plan.h"
 #include "date_utils.h"
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <stdlib.h>
+#include <dirent.h>
+#include <sys/stat.h>
 
 static int tests_run = 0;
 static int tests_failed = 0;
@@ -136,37 +140,31 @@ static void write_raw_plan(const char *path, Date date,
     fclose(f);
 }
 
-/* A crafted file with a huge ingredient_count must not yield an out-of-bounds
- * count; load must clamp it to [0, MAX_INGREDIENTS] and NUL-terminate strings. */
+static bool load_fresh(Date d, DayPlan *loaded) {
+    day_plan_clear(loaded);
+    return load_day_plan(d, loaded);
+}
+
 static void test_malicious_ingredient_count(void) {
     TEST("rejects oversized ingredient_count");
     Date d = {2026, 8, 15};
     Meal meals[SLOT_COUNT];
     uint8_t has[SLOT_COUNT] = {1, 0, 0, 0};
     memset(meals, 0, sizeof(meals));
-    memset(meals[0].name, 'A', sizeof(meals[0].name));        /* no NUL terminator */
+    memset(meals[0].name, 'A', sizeof(meals[0].name));
     for (int j = 0; j < MAX_INGREDIENTS; j++)
         memset(meals[0].ingredients[j], 'B', sizeof(meals[0].ingredients[j]));
-    meals[0].ingredient_count = 1000000;                      /* hostile */
+    meals[0].ingredient_count = 1000000;
 
     const char *path = "data/2026-08-15.ohb";
     write_raw_plan(path, d, has, meals);
 
     DayPlan loaded;
-    day_plan_clear(&loaded);
-    ASSERT(load_day_plan(d, &loaded), "structurally valid file should load");
-    ASSERT(loaded.meals[0].ingredient_count >= 0 &&
-           loaded.meals[0].ingredient_count <= MAX_INGREDIENTS,
-           "ingredient_count must be clamped");
-    ASSERT(strlen(loaded.meals[0].name) < MAX_MEAL_NAME_LEN, "name must be terminated");
-    for (int j = 0; j < MAX_INGREDIENTS; j++)
-        ASSERT(strlen(loaded.meals[0].ingredients[j]) < MAX_INGREDIENT_LEN,
-               "ingredient must be terminated");
+    ASSERT(!load_fresh(d, &loaded), "oversized count must be rejected");
     unlink(path);
     PASS();
 }
 
-/* A negative ingredient_count must not become a negative loop bound. */
 static void test_negative_ingredient_count(void) {
     TEST("rejects negative ingredient_count");
     Date d = {2026, 8, 16};
@@ -180,10 +178,163 @@ static void test_negative_ingredient_count(void) {
     write_raw_plan(path, d, has, meals);
 
     DayPlan loaded;
-    day_plan_clear(&loaded);
-    ASSERT(load_day_plan(d, &loaded), "structurally valid file should load");
-    ASSERT_EQ(loaded.meals[0].ingredient_count, 0, "negative count must clamp to 0");
+    ASSERT(!load_fresh(d, &loaded), "negative count must be rejected");
     unlink(path);
+    PASS();
+}
+
+static void test_count_six_rejected(void) {
+    TEST("rejects ingredient_count 6");
+    Date d = {2026, 8, 18};
+    Meal meals[SLOT_COUNT];
+    uint8_t has[SLOT_COUNT] = {1, 0, 0, 0};
+    memset(meals, 0, sizeof(meals));
+    snprintf(meals[0].name, MAX_MEAL_NAME_LEN, "Eggs");
+    meals[0].ingredient_count = MAX_INGREDIENTS + 1;
+
+    const char *path = "data/2026-08-18.ohb";
+    write_raw_plan(path, d, has, meals);
+
+    DayPlan loaded;
+    ASSERT(!load_fresh(d, &loaded), "count 6 must be rejected");
+    unlink(path);
+    PASS();
+}
+
+static void test_has_byte_two_rejected(void) {
+    TEST("rejects has byte 2");
+    Date d = {2026, 8, 19};
+    Meal meals[SLOT_COUNT];
+    uint8_t has[SLOT_COUNT] = {2, 0, 0, 0};
+    memset(meals, 0, sizeof(meals));
+    snprintf(meals[0].name, MAX_MEAL_NAME_LEN, "Eggs");
+
+    const char *path = "data/2026-08-19.ohb";
+    write_raw_plan(path, d, has, meals);
+
+    DayPlan loaded;
+    ASSERT(!load_fresh(d, &loaded), "has byte 2 must be rejected");
+    unlink(path);
+    PASS();
+}
+
+static void test_trailing_byte_rejected(void) {
+    TEST("rejects one extra trailing byte");
+    Date d = {2026, 8, 20};
+    Meal meals[SLOT_COUNT];
+    uint8_t has[SLOT_COUNT] = {1, 0, 0, 0};
+    memset(meals, 0, sizeof(meals));
+    snprintf(meals[0].name, MAX_MEAL_NAME_LEN, "Eggs");
+
+    const char *path = "data/2026-08-20.ohb";
+    write_raw_plan(path, d, has, meals);
+
+    DayPlan loaded;
+    ASSERT(load_fresh(d, &loaded), "valid file should load");
+
+    FILE *f = fopen(path, "ab");
+    ASSERT(f, "open for append");
+    fputc(0, f);
+    fclose(f);
+
+    ASSERT(!load_fresh(d, &loaded), "trailing byte must be rejected");
+    unlink(path);
+    PASS();
+}
+
+static void test_control_chars_sanitized(void) {
+    TEST("load strips control sequences from names");
+    Date d = {2026, 8, 21};
+    Meal meals[SLOT_COUNT];
+    uint8_t has[SLOT_COUNT] = {1, 0, 0, 0};
+    memset(meals, 0, sizeof(meals));
+    snprintf(meals[0].name, MAX_MEAL_NAME_LEN, "A\033[2JB");
+    snprintf(meals[0].ingredients[0], MAX_INGREDIENT_LEN, "C\033[2JD");
+    meals[0].ingredient_count = 1;
+
+    const char *path = "data/2026-08-21.ohb";
+    write_raw_plan(path, d, has, meals);
+
+    DayPlan loaded;
+    ASSERT(load_fresh(d, &loaded), "should load");
+    ASSERT_STR_EQ(loaded.meals[0].name, "A[2JB", "name sanitized");
+    ASSERT_STR_EQ(loaded.meals[0].ingredients[0], "C[2JD", "ingredient sanitized");
+    unlink(path);
+    PASS();
+}
+
+static void test_stored_date_mismatch(void) {
+    TEST("rejects stored date different from file name");
+    Date stored = {2026, 8, 23};
+    Meal meals[SLOT_COUNT];
+    uint8_t has[SLOT_COUNT] = {0, 0, 0, 0};
+    memset(meals, 0, sizeof(meals));
+
+    const char *path = "data/2026-08-22.ohb";
+    write_raw_plan(path, stored, has, meals);
+
+    Date lookup = {2026, 8, 22};
+    DayPlan loaded;
+    ASSERT(!load_fresh(lookup, &loaded), "date mismatch must be rejected");
+    unlink(path);
+    PASS();
+}
+
+static void test_symlink_rejected(void) {
+    TEST("rejects symlink at plan path");
+    Date d = {2026, 8, 24};
+    DayPlan plan;
+    day_plan_clear(&plan);
+    plan.date = (Date){2026, 8, 25};
+    plan.has_meal[SLOT_LUNCH] = true;
+    snprintf(plan.meals[SLOT_LUNCH].name, MAX_MEAL_NAME_LEN, "Soup");
+    ASSERT(save_day_plan(&plan), "save target");
+
+    const char *link = "data/2026-08-24.ohb";
+    ASSERT(symlink("2026-08-25.ohb", link) == 0, "create symlink");
+
+    DayPlan loaded;
+    bool loaded_ok = load_fresh(d, &loaded);
+    bool exists = plan_exists(d);
+    unlink(link);
+    unlink("data/2026-08-25.ohb");
+    ASSERT(!loaded_ok, "symlink must be rejected");
+    ASSERT(!exists, "symlink is not a plan");
+    PASS();
+}
+
+static void test_file_mode_and_no_temp(void) {
+    TEST("saved file is mode 0600 and leaves no temp file");
+    DayPlan plan;
+    day_plan_clear(&plan);
+    plan.date = (Date){2026, 8, 26};
+    plan.has_meal[SLOT_DINNER] = true;
+    snprintf(plan.meals[SLOT_DINNER].name, MAX_MEAL_NAME_LEN, "Pasta");
+    ASSERT(save_day_plan(&plan), "save");
+
+    struct stat st;
+    ASSERT(stat("data/2026-08-26.ohb", &st) == 0, "stat");
+    ASSERT_EQ((int)(st.st_mode & 0777), 0600, "mode 0600");
+
+    DIR *dir = opendir("data");
+    ASSERT(dir, "opendir");
+    int temp_files = 0;
+    struct dirent *e;
+    while ((e = readdir(dir)) != NULL) {
+        if (strncmp(e->d_name, ".tmp-", 5) == 0) temp_files++;
+    }
+    closedir(dir);
+    unlink("data/2026-08-26.ohb");
+    ASSERT_EQ(temp_files, 0, "no temp file left");
+    PASS();
+}
+
+static void test_save_rejects_invalid_date(void) {
+    TEST("save rejects invalid date");
+    DayPlan plan;
+    day_plan_clear(&plan);
+    plan.date = (Date){2026, 13, 1};
+    ASSERT(!save_day_plan(&plan), "invalid date must be rejected");
     PASS();
 }
 
@@ -212,11 +363,12 @@ static void test_bogus_date_rejected(void) {
 static void test_cleanup(void) {
     TEST("cleanup test data");
     unlink("data/2026-07-04.ohb");
-    rmdir("test_data");
+    rmdir("data");
     PASS();
 }
 
 int main(void) {
+    setenv("BOBISMFT_DATA_DIR", "data", 1);
     printf("storage tests:\n");
     test_init();
     test_save_and_load();
@@ -225,6 +377,14 @@ int main(void) {
     test_checksum_corruption();
     test_malicious_ingredient_count();
     test_negative_ingredient_count();
+    test_count_six_rejected();
+    test_has_byte_two_rejected();
+    test_trailing_byte_rejected();
+    test_control_chars_sanitized();
+    test_stored_date_mismatch();
+    test_symlink_rejected();
+    test_file_mode_and_no_temp();
+    test_save_rejects_invalid_date();
     test_bogus_date_rejected();
     test_cleanup();
 

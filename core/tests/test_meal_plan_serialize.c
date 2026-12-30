@@ -94,12 +94,26 @@ static void test_parse_caps_ingredients(void) {
     PASS();
 }
 
+static void test_parse_keeps_date(void) {
+    TEST("parse keeps the plan date");
+    DayPlan p;
+    day_plan_clear(&p);
+    p.date = (Date){2026, 12, 31};
+    ASSERT(day_plan_parse("# Lunch\nSoup\n- carrots\n", &p), "parse");
+    ASSERT_EQ(p.date.year, 2026, "year");
+    ASSERT_EQ(p.date.month, 12, "month");
+    ASSERT_EQ(p.date.day, 31, "day");
+    ASSERT(p.has_meal[SLOT_LUNCH], "lunch");
+    PASS();
+}
+
 int main(void) {
     printf("meal_plan serialize tests:\n");
     test_serialize_empty();
     test_roundtrip();
     test_parse_ignores_garbage();
     test_parse_caps_ingredients();
+    test_parse_keeps_date();
 
     printf("\n%d tests, %d failed\n", tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;

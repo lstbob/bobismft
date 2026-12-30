@@ -5,9 +5,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-#define DATA_DIR "data"
-
 bool storage_init(void);
+const char *storage_dir(void);
 bool save_day_plan(const DayPlan *plan);
 bool load_day_plan(Date date, DayPlan *out);
 bool plan_exists(Date date);

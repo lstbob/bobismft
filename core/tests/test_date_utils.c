@@ -156,6 +156,34 @@ static void test_week_start(void) {
     PASS();
 }
 
+static void test_parse_trailing_rejected(void) {
+    TEST("parse rejects trailing text");
+    Date d;
+    ASSERT(!parse_date("2026-06-17x", &d), "iso");
+    ASSERT(!parse_date("June 17, 2026 extra", &d), "us");
+    ASSERT(!parse_date("17 Jun 2026 extra", &d), "eu");
+    PASS();
+}
+
+static void test_days_in_month(void) {
+    TEST("days_in_month");
+    ASSERT_EQ(days_in_month(2024, 2), 29, "leap february");
+    ASSERT_EQ(days_in_month(2026, 2), 28, "february");
+    ASSERT_EQ(days_in_month(2026, 13), 0, "bad month");
+    ASSERT_EQ(days_in_month(2026, 0), 0, "month zero");
+    PASS();
+}
+
+static void test_month_name_cap(void) {
+    TEST("month_name_cap");
+    char buf[32];
+    month_name_cap(6, buf, sizeof(buf));
+    ASSERT(strcmp(buf, "June") == 0, "June");
+    ASSERT_EQ(month_name_cap(13, buf, sizeof(buf)), 0, "bad month");
+    ASSERT(buf[0] == '\0', "empty");
+    PASS();
+}
+
 int main(void) {
     printf("date_utils tests:\n");
     test_parse_iso();
@@ -173,6 +201,9 @@ int main(void) {
     test_add_days_year_boundary();
     test_day_of_week();
     test_week_start();
+    test_parse_trailing_rejected();
+    test_days_in_month();
+    test_month_name_cap();
 
     printf("\n%d tests, %d failed\n", tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;

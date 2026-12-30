@@ -1,39 +1,45 @@
 #include "storage.h"
 #include "date_utils.h"
 #include "meal_plan.h"
+#include "sanitize.h"
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
-#include <errno.h>
 
-#define MAGIC 0x4F484F42
+#define MAGIC 0x4F484F42u
 #define VERSION 2
+#define PATH_MAX_LEN 4096
 
-/*
- * Force a fixed-size char field to be NUL-terminated. Data read from disk is
- * untrusted: a crafted or truncated file may omit the terminator, which would
- * make later printf("%s", ...) read past the buffer.
- */
-static void terminate_field(char *buf, size_t size) {
-    buf[size - 1] = '\0';
+#define OFF_CHECKSUM 5
+#define OFF_SUM_START 6
+#define OFF_DATE 6
+#define HEADER_SIZE (4 + 1 + 1 + 12)
+#define MEAL_RECORD_SIZE (MAX_MEAL_NAME_LEN + MAX_INGREDIENTS * MAX_INGREDIENT_LEN + 4)
+#define MIN_FILE_SIZE (HEADER_SIZE + SLOT_COUNT)
+#define MAX_FILE_SIZE (MIN_FILE_SIZE + SLOT_COUNT * MEAL_RECORD_SIZE)
+
+static char g_dir[PATH_MAX_LEN];
+
+static void put_u32le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
 }
 
-/*
- * Validate and sanitize a Meal loaded from disk. The checksum only detects
- * accidental corruption (XOR-8 is trivially forgeable), so every field that
- * later drives a loop or a %s must be bounds-checked here regardless.
- */
-static void sanitize_loaded_meal(Meal *m) {
-    terminate_field(m->name, sizeof(m->name));
-    if (m->ingredient_count < 0) m->ingredient_count = 0;
-    if (m->ingredient_count > MAX_INGREDIENTS) m->ingredient_count = MAX_INGREDIENTS;
-    for (int j = 0; j < MAX_INGREDIENTS; j++) {
-        terminate_field(m->ingredients[j], sizeof(m->ingredients[j]));
-    }
+static uint32_t get_u32le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
+
+static void put_i32le(uint8_t *p, int v) { put_u32le(p, (uint32_t)v); }
+static int get_i32le(const uint8_t *p) { return (int)get_u32le(p); }
 
 static uint8_t compute_checksum(const uint8_t *data, size_t len) {
     uint8_t sum = 0;
@@ -43,144 +49,248 @@ static uint8_t compute_checksum(const uint8_t *data, size_t len) {
     return sum;
 }
 
-static const char *file_path(Date date, char *buf, size_t buf_size) {
-    snprintf(buf, buf_size, DATA_DIR "/%04d-%02d-%02d.ohb",
-             date.year, date.month, date.day);
-    return buf;
+static bool file_path(Date date, char *buf, size_t size) {
+    if (!date_valid(date)) return false;
+    int n = snprintf(buf, size, "%s/%04d-%02d-%02d.ohb", g_dir,
+                     date.year, date.month, date.day);
+    return n >= 0 && (size_t)n < size;
+}
+
+static bool make_dirs(const char *path) {
+    char tmp[PATH_MAX_LEN];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(tmp)) return false;
+    memcpy(tmp, path, len + 1);
+    for (size_t i = 1; i < len; i++) {
+        if (tmp[i] != '/') continue;
+        tmp[i] = '\0';
+        if (mkdir(tmp, 0700) == -1 && errno != EEXIST) return false;
+        tmp[i] = '/';
+    }
+    if (mkdir(tmp, 0700) == -1 && errno != EEXIST) return false;
+    return true;
 }
 
 bool storage_init(void) {
-    struct stat st = {0};
-    if (stat(DATA_DIR, &st) == -1) {
-        if (mkdir(DATA_DIR, 0700) == -1) {
+    const char *env = getenv("BOBISMFT_DATA_DIR");
+    const char *xdg = getenv("XDG_DATA_HOME");
+    const char *home = getenv("HOME");
+    int n;
+
+    if (env && env[0]) {
+        n = snprintf(g_dir, sizeof(g_dir), "%s", env);
+    } else if (xdg && xdg[0] == '/') {
+        n = snprintf(g_dir, sizeof(g_dir), "%s/bobismft", xdg);
+    } else if (home && home[0] == '/') {
+        n = snprintf(g_dir, sizeof(g_dir), "%s/.local/share/bobismft", home);
+    } else {
+        return false;
+    }
+    if (n < 0 || (size_t)n >= sizeof(g_dir)) return false;
+
+    if (!make_dirs(g_dir)) return false;
+
+    struct stat st;
+    if (stat(g_dir, &st) == -1) return false;
+    return S_ISDIR(st.st_mode) && st.st_uid == geteuid();
+}
+
+const char *storage_dir(void) {
+    return g_dir;
+}
+
+static bool write_all(int fd, const uint8_t *data, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(fd, data, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
             return false;
         }
+        if (n == 0) return false;
+        data += n;
+        len -= (size_t)n;
     }
     return true;
 }
 
+static bool write_atomic(const char *path, const uint8_t *data, size_t len) {
+    char tmp[PATH_MAX_LEN];
+    int n = snprintf(tmp, sizeof(tmp), "%s/.tmp-XXXXXX", g_dir);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) return false;
+
+    int fd = mkstemp(tmp);
+    if (fd == -1) return false;
+
+    if (!write_all(fd, data, len) || fsync(fd) == -1) {
+        close(fd);
+        unlink(tmp);
+        return false;
+    }
+    if (close(fd) == -1) {
+        unlink(tmp);
+        return false;
+    }
+    if (rename(tmp, path) == -1) {
+        unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+static size_t put_meal(uint8_t *p, const Meal *m) {
+    uint8_t *start = p;
+    memset(p, 0, MEAL_RECORD_SIZE);
+    snprintf((char *)p, MAX_MEAL_NAME_LEN, "%s", m->name);
+    sanitize_string((char *)p, MAX_MEAL_NAME_LEN);
+    p += MAX_MEAL_NAME_LEN;
+
+    int count = m->ingredient_count;
+    if (count < 0) count = 0;
+    if (count > MAX_INGREDIENTS) count = MAX_INGREDIENTS;
+    for (int j = 0; j < count; j++) {
+        snprintf((char *)p, MAX_INGREDIENT_LEN, "%s", m->ingredients[j]);
+        sanitize_string((char *)p, MAX_INGREDIENT_LEN);
+        p += MAX_INGREDIENT_LEN;
+    }
+    p = start + MAX_MEAL_NAME_LEN + MAX_INGREDIENTS * MAX_INGREDIENT_LEN;
+    put_i32le(p, count);
+    return MEAL_RECORD_SIZE;
+}
+
 bool save_day_plan(const DayPlan *plan) {
-    char path[256];
-    file_path(plan->date, path, sizeof(path));
+    if (!plan || !date_valid(plan->date)) return false;
 
-    FILE *f = fopen(path, "w+b");
-    if (!f) return false;
+    char path[PATH_MAX_LEN];
+    if (!file_path(plan->date, path, sizeof(path))) return false;
 
-    uint32_t magic = MAGIC;
-    uint8_t version = VERSION;
-    fwrite(&magic, sizeof(magic), 1, f);
-    fwrite(&version, sizeof(version), 1, f);
-    fputc(0, f);
+    uint8_t buf[MAX_FILE_SIZE];
+    memset(buf, 0, sizeof(buf));
+    put_u32le(buf, MAGIC);
+    buf[4] = VERSION;
+    put_i32le(buf + OFF_DATE, plan->date.year);
+    put_i32le(buf + OFF_DATE + 4, plan->date.month);
+    put_i32le(buf + OFF_DATE + 8, plan->date.day);
 
-    fwrite(&plan->date.year, sizeof(plan->date.year), 1, f);
-    fwrite(&plan->date.month, sizeof(plan->date.month), 1, f);
-    fwrite(&plan->date.day, sizeof(plan->date.day), 1, f);
-
+    size_t pos = HEADER_SIZE;
     for (int i = 0; i < SLOT_COUNT; i++) {
-        uint8_t has = plan->has_meal[i] ? 1 : 0;
-        fwrite(&has, sizeof(has), 1, f);
+        buf[pos++] = plan->has_meal[i] ? 1 : 0;
         if (plan->has_meal[i]) {
-            fwrite(&plan->meals[i], sizeof(Meal), 1, f);
+            pos += put_meal(buf + pos, &plan->meals[i]);
         }
     }
 
-    {
-        long data_end = ftell(f);
-        uint8_t *buf = (uint8_t *)malloc((size_t)data_end);
-        if (buf) {
-            fseek(f, 0, SEEK_SET);
-            size_t nread = fread(buf, 1, (size_t)data_end, f);
-            if (nread > 0) {
-                uint8_t sum = compute_checksum(buf + 6, nread - 6);
-                fseek(f, 5, SEEK_SET);
-                fwrite(&sum, 1, 1, f);
-            }
-            free(buf);
-        }
+    buf[OFF_CHECKSUM] = compute_checksum(buf + OFF_SUM_START, pos - OFF_SUM_START);
+    return write_atomic(path, buf, pos);
+}
+
+static bool read_file(const char *path, uint8_t **out, size_t *out_size) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1) return false;
+
+    struct stat st;
+    if (fstat(fd, &st) == -1 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (size_t)st.st_size < MIN_FILE_SIZE ||
+        (size_t)st.st_size > MAX_FILE_SIZE) {
+        close(fd);
+        return false;
     }
 
-    fclose(f);
+    size_t size = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)malloc(size);
+    if (!buf) {
+        close(fd);
+        return false;
+    }
+
+    size_t got = 0;
+    while (got < size) {
+        ssize_t n = read(fd, buf + got, size - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got != size) {
+        free(buf);
+        return false;
+    }
+    *out = buf;
+    *out_size = size;
+    return true;
+}
+
+static void get_meal(const uint8_t *p, Meal *m) {
+    memcpy(m->name, p, MAX_MEAL_NAME_LEN);
+    m->name[MAX_MEAL_NAME_LEN - 1] = '\0';
+    sanitize_string(m->name, MAX_MEAL_NAME_LEN);
+    p += MAX_MEAL_NAME_LEN;
+
+    int count = get_i32le(p + MAX_INGREDIENTS * MAX_INGREDIENT_LEN);
+    m->ingredient_count = count;
+    for (int j = 0; j < MAX_INGREDIENTS; j++) {
+        if (j < count) {
+            memcpy(m->ingredients[j], p + j * MAX_INGREDIENT_LEN, MAX_INGREDIENT_LEN);
+            m->ingredients[j][MAX_INGREDIENT_LEN - 1] = '\0';
+            sanitize_string(m->ingredients[j], MAX_INGREDIENT_LEN);
+        } else {
+            memset(m->ingredients[j], 0, MAX_INGREDIENT_LEN);
+        }
+    }
+}
+
+static bool parse_day_plan(const uint8_t *buf, size_t size, Date date, DayPlan *out) {
+    if (get_u32le(buf) != MAGIC) return false;
+    if (buf[4] != VERSION) return false;
+    if (compute_checksum(buf + OFF_SUM_START, size - OFF_SUM_START) != buf[OFF_CHECKSUM]) return false;
+
+    Date stored = {get_i32le(buf + OFF_DATE), get_i32le(buf + OFF_DATE + 4),
+                   get_i32le(buf + OFF_DATE + 8)};
+    if (!date_valid(stored) || date_cmp(stored, date) != 0) return false;
+
+    size_t pos = HEADER_SIZE;
+    size_t expected = MIN_FILE_SIZE;
+    for (int i = 0; i < SLOT_COUNT; i++) {
+        if (pos >= size) return false;
+        uint8_t has = buf[pos++];
+        if (has > 1) return false;
+        if (has) {
+            expected += MEAL_RECORD_SIZE;
+            if (expected > size) return false;
+            int count = get_i32le(buf + pos + MAX_MEAL_NAME_LEN +
+                                  MAX_INGREDIENTS * MAX_INGREDIENT_LEN);
+            if (count < 0 || count > MAX_INGREDIENTS) return false;
+            out->has_meal[i] = true;
+            get_meal(buf + pos, &out->meals[i]);
+            pos += MEAL_RECORD_SIZE;
+        }
+    }
+    if (expected != size) return false;
+
+    out->date = stored;
     return true;
 }
 
 bool load_day_plan(Date date, DayPlan *out) {
-    char path[256];
-    file_path(date, path, sizeof(path));
-
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
-
-    uint32_t magic;
-    uint8_t version;
-    if (fread(&magic, sizeof(magic), 1, f) != 1 || magic != MAGIC) {
-        fclose(f);
-        return false;
-    }
-    if (fread(&version, sizeof(version), 1, f) != 1 || version != VERSION) {
-        fclose(f);
-        return false;
-    }
-
-    uint8_t stored_checksum;
-    if (fread(&stored_checksum, 1, 1, f) != 1) {
-        fclose(f);
-        return false;
-    }
-
-    long data_start = ftell(f);
-    fseek(f, 0, SEEK_END);
-    long file_size = ftell(f);
-    fseek(f, data_start, SEEK_SET);
-
-    size_t data_len = (size_t)(file_size - data_start);
-    uint8_t *data = (uint8_t *)malloc(data_len + 1);
-    if (!data) {
-        fclose(f);
-        return false;
-    }
-    size_t nread = fread(data, 1, data_len, f);
-    if (nread != data_len || compute_checksum(data, data_len) != stored_checksum) {
-        free(data);
-        fclose(f);
-        return false;
-    }
-
-    bool ok = true;
     day_plan_clear(out);
 
-    fseek(f, (long)data_start, SEEK_SET);
-    ok = ok && fread(&out->date.year, sizeof(out->date.year), 1, f) == 1;
-    ok = ok && fread(&out->date.month, sizeof(out->date.month), 1, f) == 1;
-    ok = ok && fread(&out->date.day, sizeof(out->date.day), 1, f) == 1;
+    char path[PATH_MAX_LEN];
+    if (!file_path(date, path, sizeof(path))) return false;
 
-    for (int i = 0; ok && i < SLOT_COUNT; i++) {
-        uint8_t has;
-        if (fread(&has, sizeof(has), 1, f) != 1) { ok = false; break; }
-        out->has_meal[i] = has ? true : false;
-        if (out->has_meal[i]) {
-            if (fread(&out->meals[i], sizeof(Meal), 1, f) != 1) { ok = false; break; }
-            sanitize_loaded_meal(&out->meals[i]);
-        } else {
-            meal_clear(&out->meals[i]);
-        }
-    }
+    uint8_t *buf = NULL;
+    size_t size = 0;
+    if (!read_file(path, &buf, &size)) return false;
 
-    free(data);
-    fclose(f);
-
-    /* Reject the record if any field was short-read or the date is bogus.
-     * out->date drives MONTH_NAMES[month-1] lookups in the renderer. */
-    if (!ok || !date_valid(out->date)) {
-        return false;
-    }
-
-    return true;
+    bool ok = parse_day_plan(buf, size, date, out);
+    free(buf);
+    if (!ok) day_plan_clear(out);
+    return ok;
 }
 
 bool plan_exists(Date date) {
-    char path[256];
-    file_path(date, path, sizeof(path));
-    return access(path, F_OK) == 0;
+    char path[PATH_MAX_LEN];
+    if (!file_path(date, path, sizeof(path))) return false;
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
 int list_plans_in_range(Date start, Date end, Date *out, size_t max_count) {
